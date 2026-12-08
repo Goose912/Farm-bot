@@ -1,13 +1,14 @@
 import asyncio
 import sqlite3
 import time
+import os
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.filters import Command
 from aiogram.client.default import DefaultBotProperties
 
 # ==================== НАСТРОЙКИ ====================
-BOT_TOKEN = "ВСТАВЬ_СВОЙ_ТОКЕН_ЗДЕСЬ"
+BOT_TOKEN = os.getenv("BOT_TOKEN")
 
 CLICK_BASE_COST = 50       # базовая цена улучшения клика
 CLICK_MULTIPLIER = 1.7     # рост цены
