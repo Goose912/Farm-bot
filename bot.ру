@@ -1,0 +1,268 @@
+import asyncio
+import sqlite3
+import time
+from aiogram import Bot, Dispatcher, F
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.filters import Command
+from aiogram.client.default import DefaultBotProperties
+
+# ==================== НАСТРОЙКИ ====================
+BOT_TOKEN = "ВСТАВЬ_СВОЙ_ТОКЕН_ЗДЕСЬ"
+
+CLICK_BASE_COST = 50       # базовая цена улучшения клика
+CLICK_MULTIPLIER = 1.7     # рост цены
+PASSIVE_BASE_COST = 100    # базовая цена пассива
+PASSIVE_MULTIPLIER = 1.8
+PASSIVE_PER_LEVEL = 2      # +2 монеты/сек за уровень
+
+# ==================== БАЗА ДАННЫХ ====================
+db = sqlite3.connect("game.db", check_same_thread=False)
+db.row_factory = sqlite3.Row
+cur = db.cursor()
+cur.execute("""
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    coins INTEGER DEFAULT 0,
+    total_coins INTEGER DEFAULT 0,
+    click_power INTEGER DEFAULT 1,
+    passive_income INTEGER DEFAULT 0,
+    last_collect INTEGER,
+    click_level INTEGER DEFAULT 0,
+    passive_level INTEGER DEFAULT 0
+)
+""")
+db.commit()
+
+# ==================== ИНИЦИАЛИЗАЦИЯ ====================
+bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+dp = Dispatcher()
+
+
+# ==================== ХЕЛПЕРЫ ====================
+def get_user(user_id: int):
+    cur.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+    row = cur.fetchone()
+    return dict(row) if row else None
+
+
+def create_user(user_id: int, username: str):
+    cur.execute(
+        "INSERT INTO users (user_id, username, last_collect) VALUES (?, ?, ?)",
+        (user_id, username, int(time.time()))
+    )
+    db.commit()
+
+
+def save_user(u: dict):
+    cur.execute("""
+        UPDATE users SET coins=?, total_coins=?, click_power=?, passive_income=?,
+        last_collect=?, click_level=?, passive_level=? WHERE user_id=?
+    """, (u["coins"], u["total_coins"], u["click_power"], u["passive_income"],
+          u["last_collect"], u["click_level"], u["passive_level"], u["user_id"]))
+    db.commit()
+
+
+def add_passive(u: dict) -> int:
+    """Начисляет пассивный доход и обновляет last_collect."""
+    now = int(time.time())
+    if u["last_collect"] is None:
+        u["last_collect"] = now
+        return 0
+    elapsed = now - u["last_collect"]
+    if elapsed > 0 and u["passive_income"] > 0:
+        earned = elapsed * u["passive_income"]
+        u["coins"] += earned
+        u["total_coins"] += earned
+        u["last_collect"] = now
+        return earned
+    u["last_collect"] = now
+    return 0
+
+
+def click_cost(level: int) -> int:
+    return int(CLICK_BASE_COST * (CLICK_MULTIPLIER ** level))
+
+
+def passive_cost(level: int) -> int:
+    return int(PASSIVE_BASE_COST * (PASSIVE_MULTIPLIER ** level))
+
+
+def fmt(n: int) -> str:
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.2f}B"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(int(n))
+
+
+# ==================== КЛАВИАТУРЫ ====================
+def main_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⛏ Фармить", callback_data="farm")],
+        [InlineKeyboardButton(text="🛒 Магазин", callback_data="shop")],
+        [InlineKeyboardButton(text="👤 Профиль", callback_data="profile")],
+    ])
+
+
+def farm_menu(click_power: int):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"⛏ Фармить (+{click_power})", callback_data="farm")],
+        [InlineKeyboardButton(text="🛒 Магазин", callback_data="shop")],
+        [InlineKeyboardButton(text="◀️ В меню", callback_data="menu")],
+    ])
+
+
+def shop_menu(u: dict):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"⚡ +1 к клику — {fmt(click_cost(u['click_level']))} 🪙",
+            callback_data="buy_click"
+        )],
+        [InlineKeyboardButton(
+            text=f"💰 +{PASSIVE_PER_LEVEL} в сек — {fmt(passive_cost(u['passive_level']))} 🪙",
+            callback_data="buy_passive"
+        )],
+        [InlineKeyboardButton(text="◀️ Назад", callback_data="menu")],
+    ])
+
+
+# ==================== ВСПОМОГАТЕЛЬНОЕ ====================
+async def safe_edit(call: CallbackQuery, text: str, kb: InlineKeyboardMarkup):
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        pass  # сообщение не изменилось — игнорируем
+
+
+async def show_shop(call: CallbackQuery):
+    u = get_user(call.from_user.id)
+    add_passive(u)
+    save_user(u)
+    await safe_edit(call,
+        f"🛒 <b>Магазин улучшений</b>\n\n"
+        f"🪙 Монеты: <b>{fmt(u['coins'])}</b>\n\n"
+        f"⚡ Клик: ур. {u['click_level']} → сила {u['click_power']}\n"
+        f"💰 Пассив: ур. {u['passive_level']} → {fmt(u['passive_income'])}/сек",
+        shop_menu(u)
+    )
+
+
+# ==================== ХЕНДЛЕРЫ ====================
+@dp.message(Command("start"))
+async def cmd_start(message: Message):
+    u = get_user(message.from_user.id)
+    if not u:
+        create_user(message.from_user.id, message.from_user.username or "")
+        text = (
+            f"🎮 Привет, <b>{message.from_user.first_name}</b>!\n\n"
+            "Добро пожаловать в <b>Фарм монеток</b>!\n"
+            "• Жми «⛏ Фармить» — получай монеты\n"
+            "• Покупай улучшения в магазине\n"
+            "• Пассивный доход капает даже когда ты офлайн 🕒"
+        )
+    else:
+        text = f"🎮 С возвращением, <b>{message.from_user.first_name}</b>!\n"
+    await message.answer(text, reply_markup=main_menu())
+
+
+@dp.callback_query(F.data == "menu")
+async def cb_menu(call: CallbackQuery):
+    u = get_user(call.from_user.id)
+    add_passive(u)
+    save_user(u)
+    await safe_edit(call,
+        f"🏠 <b>Главное меню</b>\n\n"
+        f"🪙 Монеты: <b>{fmt(u['coins'])}</b>\n"
+        f"⚡ За клик: <b>{u['click_power']}</b>\n"
+        f"💰 В секунду: <b>{fmt(u['passive_income'])}</b>",
+        main_menu()
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "farm")
+async def cb_farm(call: CallbackQuery):
+    u = get_user(call.from_user.id)
+    add_passive(u)
+    u["coins"] += u["click_power"]
+    u["total_coins"] += u["click_power"]
+    save_user(u)
+
+    await safe_edit(call,
+        f"⛏ <b>Фарминг</b>\n\n"
+        f"🪙 Монеты: <b>{fmt(u['coins'])}</b>\n"
+        f"⚡ За клик: <b>{u['click_power']}</b>\n"
+        f"💰 В секунду: <b>{fmt(u['passive_income'])}</b>",
+        farm_menu(u["click_power"])
+    )
+    await call.answer(f"+{u['click_power']} 🪙")
+
+
+@dp.callback_query(F.data == "profile")
+async def cb_profile(call: CallbackQuery):
+    u = get_user(call.from_user.id)
+    add_passive(u)
+    save_user(u)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="◀️ Назад", callback_data="menu")],
+    ])
+    await safe_edit(call,
+        f"👤 <b>Профиль</b>\n\n"
+        f"🪙 Монеты: <b>{fmt(u['coins'])}</b>\n"
+        f"📊 Всего заработано: <b>{fmt(u['total_coins'])}</b>\n"
+        f"⚡ Уровень клика: <b>{u['click_level']}</b> (сила {u['click_power']})\n"
+        f"💰 Уровень пассива: <b>{u['passive_level']}</b> ({fmt(u['passive_income'])}/сек)",
+        kb
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "shop")
+async def cb_shop(call: CallbackQuery):
+    await show_shop(call)
+    await call.answer()
+
+
+@dp.callback_query(F.data == "buy_click")
+async def cb_buy_click(call: CallbackQuery):
+    u = get_user(call.from_user.id)
+    add_passive(u)
+    cost = click_cost(u["click_level"])
+    if u["coins"] < cost:
+        await call.answer("❌ Недостаточно монет!", show_alert=True)
+        return
+    u["coins"] -= cost
+    u["click_level"] += 1
+    u["click_power"] += 1
+    save_user(u)
+    await call.answer(f"✅ Сила клика: {u['click_power']}")
+    await show_shop(call)
+
+
+@dp.callback_query(F.data == "buy_passive")
+async def cb_buy_passive(call: CallbackQuery):
+    u = get_user(call.from_user.id)
+    add_passive(u)
+    cost = passive_cost(u["passive_level"])
+    if u["coins"] < cost:
+        await call.answer("❌ Недостаточно монет!", show_alert=True)
+        return
+    u["coins"] -= cost
+    u["passive_level"] += 1
+    u["passive_income"] += PASSIVE_PER_LEVEL
+    save_user(u)
+    await call.answer(f"✅ Пассив: {u['passive_income']}/сек")
+    await show_shop(call)
+
+
+# ==================== ЗАПУСК ====================
+async def main():
+    print("🤖 Бот запущен...")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
