@@ -1,0 +1,374 @@
+import asyncio
+import sqlite3
+import time
+import os
+import random
+from aiogram import Bot, Dispatcher, F
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
+from aiogram.filters import Command
+from aiogram.client.default import DefaultBotProperties
+
+# ==================== НАСТРОЙКИ ====================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬ_ТОКЕН_СЮДА_ЕСЛИ_НЕ_НА_RAILWAY")
+
+# ==================== БАЗА ДАННЫХ ====================
+db = sqlite3.connect("game.db", check_same_thread=False)
+db.row_factory = sqlite3.Row
+cur = db.cursor()
+
+# Таблица игроков
+cur.execute("""
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    coins INTEGER DEFAULT 0,
+    emeralds INTEGER DEFAULT 0,
+    click_power INTEGER DEFAULT 1,
+    click_chance INTEGER DEFAULT 40, -- Шанс добыть монету (в %)
+    emerald_chance INTEGER DEFAULT 5, -- Шанс добыть эмеральд (в %)
+    click_level INTEGER DEFAULT 1,
+    chance_level INTEGER DEFAULT 1,
+    last_collect INTEGER,
+    join_date INTEGER,
+    decoration TEXT DEFAULT 'Нет',
+    achievement TEXT DEFAULT 'Нет'
+)
+""")
+
+# Таблица домов игрока
+cur.execute("""
+CREATE TABLE IF NOT EXISTS user_houses (
+    user_id INTEGER,
+    house_id TEXT,
+    amount INTEGER DEFAULT 0,
+    PRIMARY KEY (user_id, house_id)
+)
+""")
+db.commit()
+
+# ==================== СПРАВОЧНИКИ (БАЗА) ====================
+HOUSES = {
+    "h1": {"name": "🏡 Домик в деревне", "price": 10000, "income": 500},
+    "h2": {"name": "🏢 Квартира", "price": 150000, "income": 4000},
+    "h3": {"name": "🏰 Пентхаус", "price": 1000000, "income": 25000},
+    "h4": {"name": "🏯 Особняк", "price": 10000000, "income": 200000}
+}
+
+DECORATIONS = {
+    "None": {"name": "Нет", "price": 0},
+    "glasses": {"name": "😎 Крутые очки", "price": 5},
+    "crown": {"name": "👑 Корона", "price": 15},
+    "wings": {"name": "🦋 Крылья", "price": 30},
+    "diamond": {"name": "💎 Алмазный скин", "price": 50}
+}
+
+ACHIEVEMENTS = {
+    "None": {"name": "Нет", "price": 0},
+    "noob": {"name": "🥉 Новичок", "price": 5000},
+    "rich": {"name": "🥈 Богач", "price": 50000},
+    "oligarch": {"name": "🥇 Олигарх", "price": 1000000}
+}
+
+# ==================== ИНИЦИАЛИЗАЦИЯ ====================
+bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+dp = Dispatcher()
+
+# ==================== ХЕЛПЕРЫ ====================
+def get_user(user_id: int):
+    cur.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+    row = cur.fetchone()
+    return dict(row) if row else None
+
+def create_user(user_id: int, username: str):
+    now = int(time.time())
+    cur.execute(
+        "INSERT INTO users (user_id, username, last_collect, join_date) VALUES (?, ?, ?, ?)",
+        (user_id, username, now, now)
+    )
+    db.commit()
+
+def save_user(u: dict):
+    cur.execute("""
+        UPDATE users SET coins=?, emeralds=?, click_power=?, click_chance=?, emerald_chance=?,
+        click_level=?, chance_level=?, last_collect=?, decoration=?, achievement=? WHERE user_id=?
+    """, (u["coins"], u["emeralds"], u["click_power"], u["click_chance"], u["emerald_chance"],
+          u["click_level"], u["chance_level"], u["last_collect"], u["decoration"], u["achievement"], u["user_id"]))
+    db.commit()
+
+def get_hourly_income(user_id: int) -> int:
+    cur.execute("SELECT house_id, amount FROM user_houses WHERE user_id = ?", (user_id,))
+    rows = cur.fetchall()
+    total = 0
+    for row in rows:
+        if row["house_id"] in HOUSES:
+            total += HOUSES[row["house_id"]]["income"] * row["amount"]
+    return total
+
+def add_offline_income(u: dict) -> int:
+    now = int(time.time())
+    if u["last_collect"] is None:
+        u["last_collect"] = now
+        return 0
+    
+    elapsed = now - u["last_collect"]
+    hourly = get_hourly_income(u["user_id"])
+    
+    earned = 0
+    if elapsed > 0 and hourly > 0:
+        earned = int((hourly / 3600) * elapsed)
+        u["coins"] += earned
+        u["last_collect"] = now
+        
+    return earned
+
+def fmt(n: int) -> str:
+    if n >= 1_000_000_000: return f"{n / 1_000_000_000:.2f}B"
+    if n >= 1_000_000: return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000: return f"{n / 1_000:.1f}K"
+    return str(int(n))
+
+def click_cost(level: int) -> int:
+    return int(100 * (1.6 ** level))
+
+def chance_cost(level: int) -> int:
+    return int(500 * (2.0 ** level))
+
+# ==================== КЛАВИАТУРЫ ====================
+def main_reply_kb():
+    kb = [
+        [KeyboardButton(text="⛏ Фармить")],
+        [KeyboardButton(text="🏠 Недвижимость"), KeyboardButton(text="🛒 Магазин")],
+        [KeyboardButton(text="🏆 Топы"), KeyboardButton(text="👤 Профиль")]
+    ]
+    return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+def shop_inline_kb(u: dict):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"⚡ +1 клик ({fmt(click_cost(u['click_level']))} 🪙)", callback_data="buy_click")],
+        [InlineKeyboardButton(text=f"🎯 +5% шанс ({fmt(chance_cost(u['chance_level']))} 🪙)", callback_data="buy_chance")],
+        [InlineKeyboardButton(text="👑 Купить Достижение", callback_data="shop_achieve")],
+        [InlineKeyboardButton(text="🎨 Купить Украшение (💎)", callback_data="shop_deco")]
+    ])
+
+def houses_inline_kb(u: dict):
+    kb = []
+    for h_id, data in HOUSES.items():
+        kb.append([InlineKeyboardButton(text=f"{data['name']} ({fmt(data['price'])} 🪙)", callback_data=f"buy_house_{h_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+# ==================== ХЕНДЛЕРЫ ====================
+@dp.message(Command("start"))
+async def cmd_start(message: Message):
+    u = get_user(message.from_user.id)
+    if not u:
+        create_user(message.from_user.id, message.from_user.username or "")
+        text = (
+            f"🎮 Привет, <b>{message.from_user.first_name}</b>!\n\n"
+            "Добро пожаловать в <b>Ферму</b>!\n"
+            "Теперь монеты падают не всегда (шанс 40%), а с шансом 5% можно найти Эмеральд! 💎\n\n"
+            "Покупай дома, они приносят доход каждый час, даже когда ты офлайн!"
+        )
+    else:
+        text = f"🎮 С возвращением, <b>{message.from_user.first_name}</b>!\n"
+    await message.answer(text, reply_markup=main_reply_kb())
+
+@dp.message(F.text == "⛏ Фармить")
+async def cmd_farm(message: Message):
+    u = get_user(message.from_user.id)
+    if not u: return
+    earned_offline = add_offline_income(u)
+    
+    text = ""
+    if earned_offline > 0:
+        text += f"🏠 Аренда принесла: +{fmt(earned_offline)} 🪙\n\n"
+        
+    # Проверка на клик
+    if random.randint(1, 100) <= u["click_chance"]:
+        u["coins"] += u["click_power"]
+        text += f"⛏ <b>Успех!</b> Ты добыл {u['click_power']} 🪙\n"
+        
+        # Проверка на эмеральд
+        if random.randint(1, 100) <= u["emerald_chance"]:
+            u["emeralds"] += 1
+            text += f"💎 <b>ДЖЕКПОТ!</b> Ты нашел 1 Эмеральд!\n"
+    else:
+        text += "⛏ <i>Пусто... Камень. Попробуй еще раз!</i>\n"
+        
+    text += f"\n💰 Баланс: <b>{fmt(u['coins'])}</b> 🪙 | <b>{u['emeralds']}</b> 💎"
+    save_user(u)
+    await message.answer(text)
+
+@dp.message(F.text == "🏠 Недвижимость")
+async def cmd_houses(message: Message):
+    u = get_user(message.from_user.id)
+    add_offline_income(u)
+    save_user(u)
+    
+    hourly = get_hourly_income(u["user_id"])
+    text = f"🏠 <b>Недвижимость</b>\n\nТвой доход: <b>{fmt(hourly)}</b> 🪙/час\n\nВыбери, что купить:"
+    await message.answer(text, reply_markup=houses_inline_kb(u))
+
+@dp.message(F.text == "🛒 Магазин")
+async def cmd_shop(message: Message):
+    u = get_user(message.from_user.id)
+    add_offline_income(u)
+    save_user(u)
+    
+    text = (
+        f"🛒 <b>Магазин улучшений</b>\n\n"
+        f"💰 Баланс: {fmt(u['coins'])} 🪙 | {u['emeralds']} 💎\n"
+        f"⚡ Сила клика: {u['click_power']}\n"
+        f"🎯 Шанс дропа: {u['click_chance']}%\n"
+        f"💎 Шанс эмеральда: {u['emerald_chance']}%"
+    )
+    await message.answer(text, reply_markup=shop_inline_kb(u))
+
+@dp.message(F.text == "👤 Профиль")
+async def cmd_profile(message: Message):
+    u = get_user(message.from_user.id)
+    add_offline_income(u)
+    save_user(u)
+    
+    now = int(time.time())
+    days = (now - u["join_date"]) // 86400
+    hours = ((now - u["join_date"]) % 86400) // 3600
+    
+    deco = DECORATIONS[u["decoration"]]["name"]
+    achiev = ACHIEVEMENTS[u["achievement"]]["name"]
+    
+    text = (
+        f"👤 <b>Профиль игрока</b>\n\n"
+        f"🏷 Имя: {u['username']}\n"
+        f"⏳ В игре: {days} д. {hours} ч.\n\n"
+        f"💰 Монеты: <b>{fmt(u['coins'])}</b>\n"
+        f"💎 Эмеральды: <b>{u['emeralds']}</b>\n"
+        f"🏠 Доход: <b>{fmt(get_hourly_income(u['user_id']))}</b>/час\n\n"
+        f"🎨 Украшение: {deco}\n"
+        f"🏆 Достижение: {achiev}"
+    )
+    await message.answer(text)
+
+@dp.message(F.text == "🏆 Топы")
+async def cmd_tops(message: Message):
+    cur.execute("SELECT username, coins FROM users ORDER BY coins DESC LIMIT 5")
+    top_coins = cur.fetchall()
+    
+    text = "🏆 <b>Топ по монетам:</b>\n"
+    for i, row in enumerate(top_coins, 1):
+        text += f"{i}. {row['username']} — {fmt(row['coins'])} 🪙\n"
+        
+    cur.execute("SELECT username, emeralds FROM users ORDER BY emeralds DESC LIMIT 5")
+    top_em = cur.fetchall()
+    
+    text += "\n💎 <b>Топ по эмеральдам:</b>\n"
+    for i, row in enumerate(top_em, 1):
+        text += f"{i}. {row['username']} — {row['emeralds']} 💎\n"
+        
+    await message.answer(text)
+
+# ==================== ПОКУПКИ (INLINE) ====================
+@dp.callback_query(F.data == "buy_click")
+async def cb_buy_click(call: CallbackQuery):
+    u = get_user(call.from_user.id)
+    cost = click_cost(u["click_level"])
+    if u["coins"] < cost:
+        await call.answer("❌ Недостаточно монет!", show_alert=True)
+        return
+    u["coins"] -= cost
+    u["click_level"] += 1
+    u["click_power"] += 1
+    save_user(u)
+    await call.answer("✅ Сила клика увеличена!")
+    await cmd_shop(call.message)
+
+@dp.callback_query(F.data == "buy_chance")
+async def cb_buy_chance(call: CallbackQuery):
+    u = get_user(call.from_user.id)
+    if u["click_chance"] >= 95:
+        await call.answer("🎯 Максимальный шанс (95%) уже достигнут!", show_alert=True)
+        return
+    cost = chance_cost(u["chance_level"])
+    if u["coins"] < cost:
+        await call.answer("❌ Недостаточно монет!", show_alert=True)
+        return
+    u["coins"] -= cost
+    u["chance_level"] += 1
+    u["click_chance"] += 5
+    save_user(u)
+    await call.answer("✅ Шанс добычи увеличен на 5%!")
+    await cmd_shop(call.message)
+
+@dp.callback_query(F.data.startswith("buy_house_"))
+async def cb_buy_house(call: CallbackQuery):
+    h_id = call.data.split("_")[2]
+    h_data = HOUSES[h_id]
+    u = get_user(call.from_user.id)
+    
+    if u["coins"] < h_data["price"]:
+        await call.answer("❌ Недостаточно монет!", show_alert=True)
+        return
+        
+    u["coins"] -= h_data["price"]
+    cur.execute("SELECT amount FROM user_houses WHERE user_id = ? AND house_id = ?", (u["user_id"], h_id))
+    row = cur.fetchone()
+    if row:
+        cur.execute("UPDATE user_houses SET amount = amount + 1 WHERE user_id = ? AND house_id = ?", (u["user_id"], h_id))
+    else:
+        cur.execute("INSERT INTO user_houses (user_id, house_id, amount) VALUES (?, ?, 1)", (u["user_id"], h_id))
+    db.commit()
+    save_user(u)
+    
+    await call.answer(f"✅ Куплено: {h_data['name']}!", show_alert=True)
+    await cmd_houses(call.message)
+
+@dp.callback_query(F.data == "shop_deco")
+async def cb_shop_deco(call: CallbackQuery):
+    kb = []
+    for d_id, data in DECORATIONS.items():
+        if d_id == "None": continue
+        kb.append([InlineKeyboardButton(text=f"{data['name']} — {data['price']} 💎", callback_data=f"buy_deco_{d_id}")])
+    await call.message.answer("🎨 <b>Украшения (за Эмеральды):</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+    await call.answer()
+
+@dp.callback_query(F.data.startswith("buy_deco_"))
+async def cb_buy_deco(call: CallbackQuery):
+    d_id = call.data.split("_")[2]
+    d_data = DECORATIONS[d_id]
+    u = get_user(call.from_user.id)
+    if u["emeralds"] < d_data["price"]:
+        await call.answer("❌ Недостаточно эмеральдов!", show_alert=True)
+        return
+    u["emeralds"] -= d_data["price"]
+    u["decoration"] = d_id
+    save_user(u)
+    await call.answer(f"✅ Украшение {d_data['name']} надето!", show_alert=True)
+
+@dp.callback_query(F.data == "shop_achieve")
+async def cb_shop_achieve(call: CallbackQuery):
+    kb = []
+    for a_id, data in ACHIEVEMENTS.items():
+        if a_id == "None": continue
+        kb.append([InlineKeyboardButton(text=f"{data['name']} — {fmt(data['price'])} 🪙", callback_data=f"buy_ach_{a_id}")])
+    await call.message.answer("🏆 <b>Достижения (за Монеты):</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+    await call.answer()
+
+@dp.callback_query(F.data.startswith("buy_ach_"))
+async def cb_buy_ach(call: CallbackQuery):
+    a_id = call.data.split("_")[2]
+    a_data = ACHIEVEMENTS[a_id]
+    u = get_user(call.from_user.id)
+    if u["coins"] < a_data["price"]:
+        await call.answer("❌ Недостаточно монет!", show_alert=True)
+        return
+    u["coins"] -= a_data["price"]
+    u["achievement"] = a_id
+    save_user(u)
+    await call.answer(f"✅ Достижение {a_data['name']} получено!", show_alert=True)
+
+# ==================== ЗАПУСК ====================
+async def main():
+    print("🤖 Бот запущен...")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
